@@ -1,0 +1,631 @@
+# Staff Engineer Design & Implementation Plan: Multi-Channel Transcript Integration
+
+This document outlines the engineering design and implementation plan to add **Chat**, **WhatsApp**, and **Email** auditing capabilities to the existing **CallLevelAnalytics** pipeline.
+
+---
+
+## 1. Existing System vs Proposed Design
+
+The core design principle is **maximum reuse of downstream evaluation engines** and **decoupling the ingestion format from the auditing core**. By standardizing raw multi-channel formats into a unified flat transcript string during the worker's normalization phase, the scorecard matching, RAG lookup, and evaluation layers remain completely unchanged.
+
+### Component Reuse & Modification Map
+
+| Component | Reuse As-Is | Modify | New | Reason |
+| :--- | :---: | :---: | :---: | :--- |
+| **AWS SQS Queue** | **X** | | | The existing queue receives S3 Put events or retrigger payloads. We do not need separate queues for different channels; metadata on the messages and database rows handles routing. |
+| **S3 Storage Bucket** | **X** | | | Keep one unified bucket. Organizes files using channel-specific folder prefixes (`transcripts/chat/`, `transcripts/email/`, etc.) for clean partition keys. |
+| **PostgreSQL Database** | | **X** | | The `conversation` table already contains a `channel` column. We will extend the database constraints to allow `Chat`, `WhatsApp`, and `Email` in addition to `Call`, and mark `duration_seconds` as optional (or default to 0 for text-only interactions). |
+| **LLM Auditing Clients** | **X** | | | [openAIClient.py](file:///c:/Users/vansh/Desktop/convobrain/CallLevelAnalytics/clients/openAIClient.py), [groqClient.py](file:///c:/Users/vansh/Desktop/convobrain/CallLevelAnalytics/clients/groqClient.py), and [geminiClient.py](file:///c:/Users/vansh/Desktop/convobrain/CallLevelAnalytics/clients/geminiClient.py) remain 100% channel-agnostic. They process raw text strings and evaluate parameters. |
+| **SQS Consumer Daemon** | | **X** | | Modify [main.py](file:///c:/Users/vansh/Desktop/convobrain/CallLevelAnalytics/main.py) to read the channel type from the DB context and invoke the correct normalizer. |
+| **Normalizer Component** | | | **X** | Create a channel-aware normalizer registry (e.g., `TranscriptNormalizerFactory`) to map various JSON formats (`messages[]` or email threads) into a flat string. |
+| **Daily/Weekly Workflows** | **X** | | | Prefect workflows ([serve.py](file:///c:/Users/vansh/Desktop/convobrain/CallLevelAnalytics/workflows/serve.py)) aggregate coaching summaries from `parameter_result` logs. These logs remain structured similarly, meaning feedback logic is unaffected. |
+| **RAG / Vectorstore** | **X** | | | [VectorstoreClient.py](file:///c:/Users/vansh/Desktop/convobrain/CallLevelAnalytics/clients/VectorstoreClient.py) remains unchanged. It queries ChromaDB to fetch reference documents based on extracted text queries, regardless of the source channel. |
+
+---
+
+## 2. High-Level Architecture
+
+### A. Architecture Diagram
+
+```
+       +------------------+     +------------------+     +------------------+
+       |  Live Chat App   |     |  WhatsApp Webhook|     |   Email Daemon   |
+       +--------+---------+     +--------+---------+     +--------+---------+
+                |                        |                        |
+                +-------------------+    |    +-------------------+
+                                    |    |    | (Upload JSON Transcript)
+                                    v    v    v
+                              +----------+----------+
+                              |   AWS S3 Bucket     |
+                              |   (Single Bucket)   |
+                              +----------+----------+
+                                         |
+                                         | (S3 Put Event Notification)
+                                         v
+                              +----------+----------+
+                              |   AWS SQS Queue     |
+                              +----------+----------+
+                                         |
+                                         | (Async Poll - Concurrency limit: 10)
+                                         v
+                              +----------+----------+
+                              | SQS Worker (main.py)|
+                              +----+-----+-----+----+
+                                   |     |     |
+                 +-----------------+     |     +-----------------+
+                 |                       |                       |
+                 | (Fetch Context)       | (Normalize)           | (Audit Audit Audit)
+                 v                       v                       v
+      +----------+----------+   +--------+--------+   +----------+----------+
+      |    PostgreSQL       |   | Channel-Aware   |   | LLMs (OpenAI/Groq)  |
+      |  (Conversation Col) |   |  Normalizers    |   |  - Bypasses NA      |
+      +---------------------+   +-----------------+   +---------------------+
+```
+
+### B. Sequence Diagram
+
+This diagram traces an email thread processing path. Other channels follow the same pattern:
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Ingestion as Upstream Ingestion
+    participant S3 as S3 Transcript Bucket
+    participant SQS as SQS Queue
+    participant Worker as Worker (main.py)
+    participant DB as PostgreSQL
+    participant Norm as NormalizerFactory
+    participant LLM as LLM Engine (OpenAI/Groq)
+
+    %% 1. Ingestion Phase
+    Ingestion->>DB: Create Conversation Row (channel='Email', transcript_link=null)
+    DB-->>Ingestion: Return conversation_id (UUID)
+    Ingestion->>S3: Upload JSON to 'transcripts/email/{company_id}/{conversation_id}.json'
+    Ingestion->>DB: Update Conversation Row (set transcript_link = S3 key)
+    Ingestion->>SQS: Push S3 Put Event Notification
+
+    %% 2. Worker Processing Phase
+    Worker->>SQS: Receive Message (long poll)
+    SQS-->>Worker: S3 Put Event Message
+    Worker->>Worker: Change message visibility to 240s
+    Worker->>DB: get_conversation_context(conversation_id)
+    DB-->>Worker: Context (channel='Email', agent_id, company_id)
+    Worker->>S3: Download JSON transcript
+    S3-->>Worker: JSON Thread Payload
+    Worker->>Norm: normalize(JSON, channel='Email')
+    note over Norm: Prepends subject, sorts by timestamp,<br/>strips bot logs, and flattens turns
+    Norm-->>Worker: Unified Flat String
+
+    %% 3. Auditing & Storage Phase
+    Worker->>LLM: generate_insights() & resolve_not_applicable_parameters()
+    LLM-->>Worker: Active parameters (non-NA)
+    Worker->>LLM: audit_conversation(flat_transcript)
+    LLM-->>Worker: AuditResult
+    Worker->>DB: save_audit_results() & save_non_qa_results()
+    Worker->>SQS: delete_message(receipt_handle)
+```
+
+### C. Data Flow Diagram
+
+```
+[Raw Ingestion Data] 
+       │
+       ▼
+[Upstream Pipeline] ──(Write Metadata)──► [PostgreSQL]
+       │
+  (Upload JSON)
+       │
+       ▼
+ [AWS S3 Bucket] ──(S3 Event)──► [AWS SQS] ──(Poll)──► [main.py Worker]
+                                                          │
+                                                (Fetch Row & Download)
+                                                          │
+                                                          ▼
+                                                  [Channel Router]
+                                                   ├── Call  ► [Legacy Normalizer] ──┐
+                                                   ├── Chat  ► [Chat Normalizer] ────┼─► [Unified Transcript String]
+                                                   ├── WApp  ► [WhatsApp Normalizer] ─┤
+                                                   └── Email ► [Email Normalizer] ───┘
+                                                                                               │
+                                                                                               ▼
+                                                                                     [LLM Auditing Engine]
+                                                                                               │
+                                                                                         (Save Results)
+                                                                                               │
+                                                                                               ▼
+                                                                                     [PostgreSQL snapshots]
+```
+
+---
+
+## 3. Database Design
+
+### A. Existing ER Diagram
+The system's database schema maps conversations to agents and logs results:
+
+```mermaid
+erDiagram
+    user {
+        uuid id PK
+        string first_name
+        string role
+    }
+    conversation {
+        uuid id PK
+        uuid company_id FK
+        uuid agent_id FK
+        string channel "Call"
+        string transcript_link
+        integer duration_seconds
+        timestamp updated_at
+    }
+    conversation_evaluation {
+        uuid id PK
+        uuid conversation_id FK
+        string status
+    }
+    parameter_result {
+        uuid id PK
+        uuid conversation_evaluation_id FK
+        text ai_indication_log
+    }
+
+    user ||--o{ conversation : "manages"
+    conversation ||--o{ conversation_evaluation : "has"
+    conversation_evaluation ||--o{ parameter_result : "yields"
+```
+
+### B. Proposed ER Diagram
+The schema remains mostly unchanged. We simply update column constraints:
+
+```mermaid
+erDiagram
+    user {
+        uuid id PK
+        string first_name
+        string role
+    }
+    conversation {
+        uuid id PK
+        uuid company_id FK
+        uuid agent_id FK
+        string channel "Call | Chat | WhatsApp | Email"
+        string transcript_link
+        integer duration_seconds "nullable or default=0"
+        string recording_link "nullable"
+        timestamp updated_at
+    }
+    conversation_evaluation {
+        uuid id PK
+        uuid conversation_id FK
+        string status
+    }
+    parameter_result {
+        uuid id PK
+        uuid conversation_evaluation_id FK
+        text ai_indication_log
+    }
+
+    user ||--o{ conversation : "manages"
+    conversation ||--o{ conversation_evaluation : "has"
+    conversation_evaluation ||--o{ parameter_result : "yields"
+```
+
+### C. Database Changes Explanation
+* **No new tables are required**: Introducing separate tables for different channels would complicate joins, break downstream aggregation queries, and require rewriting the calibration logic.
+* **Modify `conversation` Table Constraints**:
+  * **Channel Enum**: Update check constraints on the `channel` column to accept: `'Call', 'Chat', 'WhatsApp', 'Email'`.
+  * **Nullable Columns**: 
+    * `duration_seconds`: Mark as nullable (or default to 0) since interactions like email threads do not have a defined duration.
+    * `recording_link`: Mark as nullable since text-only channels do not have audio recordings.
+* **Why this is clean**: Downstream components like `daily_agent_feedback` query the `parameter_result` table linked to conversations. Since we keep the same relationship schema, all workflows continue to run automatically.
+
+---
+
+## 4. Detailed Design
+
+This section outlines how Chat, WhatsApp, and Email payloads are formatted and processed.
+
+```
+                                +---------------------------+
+                                |  Multi-Channel Ingestion  |
+                                +-------------+-------------+
+                                              |
+                       +----------------------+----------------------+
+                       |                      |                      |
+                       v                      v                      v
+               +---------------+      +---------------+      +---------------+
+               |     Chat      |      |   WhatsApp    |      |     Email     |
+               +---------------+      +---------------+      +---------------+
+               | JSON:         |      | JSON:         |      | JSON:         |
+               | - messages[]  |      | - messages[]  |      | - subject     |
+               | - role        |      | - media type  |      | - replies     |
+               | - timestamp   |      | - media ref   |      | - headers     |
+               +---------------+      +---------------+      +---------------+
+```
+
+### A. Chat Channel
+#### 1. JSON Schema Format
+```json
+{
+  "conversation_id": "01597a3a-704f-414e-b111-7866f6a6a509",
+  "channel": "Chat",
+  "metadata": {
+    "started_at": "2026-06-13T10:00:00Z",
+    "ended_at": "2026-06-13T10:15:00Z",
+    "platform": "live_chat"
+  },
+  "messages": [
+    {
+      "speaker": "Customer",
+      "role": "customer",
+      "text": "Hello, I want to inquire about product pricing.",
+      "timestamp": "2026-06-13T10:00:05Z"
+    },
+    {
+      "speaker": "System",
+      "role": "bot",
+      "text": "Routing you to an agent...",
+      "timestamp": "2026-06-13T10:00:10Z"
+    },
+    {
+      "speaker": "Agent",
+      "role": "agent",
+      "text": "Hi! The price starts at $450.",
+      "timestamp": "2026-06-13T10:00:30Z"
+    }
+  ]
+}
+```
+
+#### 2. End-to-End Processing
+* **Storage Flow**: Upstream registers a row in the `conversation` table with `channel = 'Chat'`.
+* **S3 Flow**: Upstream uploads the JSON to `transcripts/chat/{company_id}/{conversation_id}.json` and updates `transcript_link` in PostgreSQL.
+* **SQS Flow**: S3 event fires SQS → worker retrieves message.
+* **Worker Flow**: Worker loads the conversation, fetches DB details, downloads S3 JSON, and calls the chat normalizer.
+* **Normalization Logic**:
+  1. Filters out messages where `role == 'bot'` or `role == 'system'`.
+  2. Sorts messages chronologically by `timestamp`.
+  3. Combines consecutive messages by the same speaker.
+  4. Formats as a flat string: `(Customer) Hello, I want to inquire about product pricing. (Agent) Hi! The price starts at $450.`
+* **Retrigger Flow**: Fetches via DB `transcript_link`, downloads from S3, normalizes, and reruns auditing.
+* **Audit Flow**: Standard `gpt-4o-mini` evaluation runs on the normalized string.
+
+---
+
+### B. WhatsApp Channel
+#### 1. JSON Schema Format
+```json
+{
+  "conversation_id": "83ec37c4-dba4-4476-b8ca-a8c0f91455a1",
+  "channel": "WhatsApp",
+  "metadata": {
+    "phone_number": "+919999999999"
+  },
+  "messages": [
+    {
+      "speaker": "Customer",
+      "role": "customer",
+      "text": "What is the price of this product?",
+      "timestamp": "2026-06-13T10:00:05Z",
+      "message_type": "text"
+    },
+    {
+      "speaker": "Customer",
+      "role": "customer",
+      "text": "[Image]",
+      "timestamp": "2026-06-13T10:01:00Z",
+      "message_type": "image",
+      "attachment_ref": "s3://company-media/whatsapp/image123.jpg"
+    },
+    {
+      "speaker": "Agent",
+      "role": "agent",
+      "text": "The price is Rs. 450.",
+      "timestamp": "2026-06-13T10:01:30Z",
+      "message_type": "text"
+    }
+  ]
+}
+```
+
+#### 2. End-to-End Processing
+* **Storage Flow**: Upstream inserts `conversation` row (`channel = 'WhatsApp'`).
+* **S3 Flow**: Ingests JSON into `transcripts/whatsapp/{company_id}/{conversation_id}.json`.
+* **SQS Flow**: S3 upload triggers SQS payload.
+* **Worker Flow**: Downloads file, matches `channel == 'WhatsApp'`, and runs normalizer.
+* **Normalization Logic**:
+  * Follows the same flow as the chat normalizer, with one addition:
+  * For messages where `message_type != 'text'`, it inserts the type as a placeholder (e.g. `[Image]` or `[Document]`) in the text field. The worker does not download media attachments in version 1.
+* **Retrigger Flow**: Re-downloads via S3 link and runs evaluation.
+* **Audit Flow**: The auditor uses the text placeholders to evaluate agent responses (e.g., verifying if the agent properly addressed an uploaded image or document).
+
+---
+
+### C. Email Channel
+#### 1. JSON Schema Format
+```json
+{
+  "conversation_id": "cca599e9-736c-4b9c-bb01-dc01b45f0cf7",
+  "channel": "Email",
+  "metadata": {
+    "subject": "Re: Quote Enquiry"
+  },
+  "messages": [
+    {
+      "speaker": "Customer",
+      "role": "customer",
+      "from": "cust@gmail.com",
+      "to": ["sales@company.com"],
+      "text": "Hi, please send the pricing breakdown.",
+      "timestamp": "2026-06-10T09:00:00Z"
+    },
+    {
+      "speaker": "Agent",
+      "role": "agent",
+      "from": "sales@company.com",
+      "to": ["cust@gmail.com"],
+      "text": "Hi! The breakdown is attached. Let me know if you have questions.",
+      "timestamp": "2026-06-10T14:30:00Z"
+    }
+  ]
+}
+```
+
+#### 2. End-to-End Processing
+* **Storage Flow**: Upstream inserts `conversation` row (`channel = 'Email'`).
+* **S3 Flow**: JSON thread saved at `transcripts/email/{company_id}/{conversation_id}.json`.
+* **SQS Flow**: SQS notification is sent.
+* **Worker Flow**: SQS worker picks up the job, reads `channel = 'Email'` from DB, downloads file, and runs email normalizer.
+* **Normalization Logic**:
+  1. Prepends the email subject: `Subject: Re: Quote Enquiry`.
+  2. Sorts messages chronologically by timestamp.
+  3. Strips quoted reply history if upstream included it.
+  4. Truncates long threads to a maximum of 50,000 characters to prevent context-window limit errors.
+  5. Flattens into a unified string: `Subject: Re: Quote Enquiry (Customer) Hi, please send the pricing breakdown. (Agent) Hi! The breakdown is attached...`
+* **Retrigger Flow**: Re-downloads the S3 JSON thread and audits.
+* **Audit Flow**: Evaluates the email thread against scorecard rules (e.g., proper tone, response time, clarity).
+
+---
+
+## 5. Worker Changes
+
+To support these channels, we will make small modifications to the SQS worker logic while keeping it backward-compatible:
+
+```
+                  +--------------------------------+
+                  |  main.py: process_message()    |
+                  +---------------+----------------+
+                                  |
+                   Get Channel from DB Context
+                                  |
+                                  v
+                  +---------------+----------------+
+                  |    TranscriptNormalizerFactory |
+                  +---------------+----------------+
+                                  |
+         +------------------------+------------------------+
+         |                        |                        |
+         v                        v                        v
++--------+--------+      +--------+--------+      +--------+--------+
+|  ChatNormalizer |      | EmailNormalizer |      |  CallNormalizer |
++-----------------+      +-----------------+      +-----------------+
+```
+
+### A. How the Worker Determines the Channel
+Inside `process_message()`, the worker fetches the conversation context from the database:
+```python
+conv_context = await db_client.get_conversation_context(conversation_id)
+channel = conv_context.channel # Call, Chat, WhatsApp, or Email
+```
+The database context acts as the single source of truth. The worker uses this `channel` value to load the correct normalizer.
+
+### B. Dynamic Transcript Normalization
+Instead of using hardcoded key extraction, we will implement a normalizer registry:
+```python
+class TranscriptNormalizerFactory:
+    @staticmethod
+    def get_normalizer(channel: str):
+        if channel == "Call":
+            return CallNormalizer()
+        elif channel in ["Chat", "WhatsApp"]:
+            return ChatNormalizer()
+        elif channel == "Email":
+            return EmailNormalizer()
+        else:
+            raise ValueError(f"Unknown channel: {channel}")
+```
+Each normalizer class accepts the raw downloaded JSON and implements a `normalize()` method that returns a standard, flat string.
+
+### C. Keeping the Auditor Channel-Agnostic
+The auditing clients (`openAIClient`, `groqClient`, `geminiClient`) should remain completely unaware of the source channel. 
+* They receive a flat text transcript string, a scorecard, and evaluation prompts.
+* By handling channel-specific formatting inside the normalizers, we can reuse our auditing logic without modification.
+
+### D. File Change Map
+* **Files Modified**:
+  * [main.py](file:///c:/Users/vansh/Desktop/convobrain/CallLevelAnalytics/main.py): Update SQS worker logic to fetch channel metadata and call the normalizer factory.
+  * [clients/DatabaseClient.py](file:///c:/Users/vansh/Desktop/convobrain/CallLevelAnalytics/clients/DatabaseClient.py): Update `get_conversation_context` to select and return the `channel` column.
+  * [schema/models.py](file:///c:/Users/vansh/Desktop/convobrain/CallLevelAnalytics/schema/models.py): Add `channel` as an optional field on `ConversationContextModel`.
+* **Files Untouched**:
+  * All LLM client classes (`openAIClient.py`, `groqClient.py`, `geminiClient.py`).
+  * Database save operations (`save_audit_results`).
+  * ChromaDB search interfaces (`VectorstoreClient.py`).
+
+---
+
+## 6. New Components to Add
+
+To support the multi-channel pipeline, we will add the following components:
+
+```
+[Ingestion API] ──────► [Normalizer Registry] ──────► [Standardized Output]
+(New Endpoints)          (Normalizer Classes)         (Auditor Input)
+```
+
+1. **Ingestion API Routes** (Upstream):
+   * Simple validation layers to ensure uploaded JSON files conform to Chat, WhatsApp, or Email schemas before updating Postgres and triggering SQS.
+2. **Normalizer Interface and Classes**:
+   * `BaseNormalizer`: Interface defining the `normalize(json_data: dict) -> str` signature.
+   * `CallNormalizer`: Processes legacy `speaker_level_utterance` blocks.
+   * `ChatNormalizer`: Handles live chat turn compression and strips system/bot events.
+   * `EmailNormalizer`: Formats threads, prepends subject lines, and handles message truncation.
+3. **Normalizer Factory**:
+   * `TranscriptNormalizerFactory`: Registry that returns the correct normalizer instance based on the database channel type.
+4. **Email Header Utilities**:
+   * Small regex helpers to clean quoted replies and clean up email signatures.
+
+---
+
+## 7. Edge Cases
+
+Here is our handling strategy for key edge cases outlined in the requirements document:
+
+| ID | Edge Case Scenario | Why it Happens | System Impact | Mitigation & Recovery Strategy |
+| :--- | :--- | :--- | :--- | :--- |
+| **E-1** | `conversation_id` in JSON not in DB | Upstream did not write to PostgreSQL before uploading the S3 file. | Worker fails to load conversation context. | **Stop and Fail**: Log a critical error. The message is left in SQS to be processed again later, giving Postgres time to sync. If it fails repeatedly, it is routed to the DLQ. |
+| **E-5** | Empty messages array in JSON | Upstream uploaded a corrupted file or an empty interaction. | The auditor cannot run evaluations on empty transcripts. | **Fail Early**: Log a warning, skip LLM calls, and save an empty evaluation record. Delete the message from SQS. |
+| **E-6** | Out-of-order chat messages | Raw messages arrive out of sequence due to network delays. | Out-of-order text can confuse the LLM auditor. | **Chronological Sorting**: The normalizer checks for `timestamp` fields and sorts the message array before formatting. |
+| **E-8** | WhatsApp image/document media messages | A customer sends an image or file instead of text. | The LLM cannot analyze binary data directly. | **Text Placeholders**: Ingest placeholders like `[Image]` or `[Document]` in the transcript string so the LLM is aware an attachment was sent. |
+| **E-9** | Long email threads | Customers reply back and forth, building up a massive thread history. | Exceeds LLM context limits and inflates API costs. | **Truncation**: The normalizer truncates threads to a maximum of 50,000 characters and keeps only the last 10 replies. |
+| **E-12** | Legacy call JSON used for Chat row | Upstream used the wrong file template. | Parsing `messages` returns an error. | **Automatic Fallback**: The normalizer catches the exception and falls back to parsing `speaker_level_utterance` arrays. |
+
+---
+
+## 8. Failure Scenarios
+
+This section outlines how the system recovers from common run-time failures:
+
+```
+               [Worker Processes Message]
+                           │
+                 Does DB Context Exist?
+                 ├── No  ► [Queue retry / DLQ after 4 attempts]
+                 └── Yes
+                           │
+                  Download S3 Payload
+                 ├── Fail ► [Visibility Timeout extends, retry later]
+                 └── Success
+                           │
+                   Validate JSON Shape
+                 ├── Empty/Corrupt ► [Save empty evaluation, delete msg]
+                 └── Valid
+                           │
+                   Run LLM Audits
+                 ├── Timeout/Crash  ► [Roll back, keep in SQS queue]
+                 └── Success
+                           │
+                     Delete Message
+```
+
+### A. Missing DB Row
+* **Scenario**: SQS worker polls a message, but the corresponding conversation ID does not exist in PostgreSQL.
+* **Resolution**: The worker raises a `DatabaseException` and skips the job. The message remains in SQS and is retried. If it fails 4 times, SQS moves it to the DLQ.
+
+### B. Missing `transcript_link`
+* **Scenario**: S3 uploaded the file, but upstream failed to write the path to PostgreSQL.
+* **Resolution**: The worker uses the S3 key provided in the SQS event payload as a backup. It logs a warning reminding the team to update `transcript_link` in PostgreSQL.
+
+### C. Duplicate S3 Uploads
+* **Scenario**: Upstream overwrites a transcript file in S3, triggering duplicate SQS events.
+* **Resolution**: If the evaluation is already marked as `Completed` in PostgreSQL, the worker logs a message and deletes the duplicate SQS message.
+
+### D. Email Thread Reply Loops
+* **Scenario**: Email threads contain long inline quote chains.
+* **Resolution**: The normalizer uses regex patterns to identify and strip signature blocks and common reply dividers (e.g., `On Date, User wrote:`).
+
+### E. Worker Crash mid-process
+* **Scenario**: The Docker container restarts or encounters an out-of-memory error while processing a message.
+* **Resolution**: Since SQS messages are only deleted *after* results are successfully saved to PostgreSQL, the message will become visible again in the queue and be processed by a new worker.
+
+---
+
+## 9. Design Decisions & Trade-offs
+
+### A. Why Reuse the Existing Worker?
+* **Pros**: Reusing the worker prevents us from having to manage, scale, and monitor separate consumer services. It also keeps our codebase smaller and simpler.
+* **Cons**: All audit jobs share the same SQS queue and concurrency limit (10). If a massive batch of email threads is ingested, it could delay the processing of real-time call audits.
+* **Decision**: We will reuse the worker to keep operations simple. If queue backlogs become an issue, we can split the SQS queue into high-priority (calls) and low-priority (emails) queues.
+
+### B. Why Keep One Conversation Table?
+* **Pros**: Keeping all interactions in the `conversation` table allows us to run unified queries for agent dashboards, reports, and coaching aggregation without complex table joins.
+* **Cons**: The table schema contains columns (like `duration_seconds`) that are not applicable to text channels.
+* **Decision**: We will make non-applicable columns nullable. This is cleaner than managing separate tables and keeps database relationships simple.
+
+### C. Why Keep One S3 Bucket?
+* **Pros**: Simplifies IAM security policies and SQS bucket event configurations.
+* **Cons**: A single bucket can become cluttered.
+* **Decision**: We will use clean folder partitions (`transcripts/call/`, `transcripts/chat/`) to organize files within the single bucket.
+
+### D. Why Use Normalizers?
+* **Pros**: Isolates formatting logic. The LLM client remains completely channel-agnostic and only has to process flat text strings.
+* **Cons**: We lose some channel-specific metadata (like email timestamps or chat message delivery statuses) during normalization.
+* **Decision**: Standardizing the transcripts is the right choice. The LLM auditor only needs conversational text to evaluate agent behavior, and keeping the audit engine simple is a priority.
+
+---
+
+## 10. Reviewer Interview Questions & Answers
+
+### Architecture Questions
+* **Q**: "Why not create separate SQS queues for Chat, Email, and WhatsApp to isolate processing loads?"
+* **A**: A single queue is simpler to manage and scale. We can use message metadata to route jobs. If email processing latency starts to impact call audits, we can split the queues in a future phase.
+* **Q**: "If a normalizer fails during processing, how do we prevent the queue from getting blocked?"
+* **A**: Normalizer errors are caught inside the `try/except` block of `process_message()`. The worker logs the error, saves an error state to PostgreSQL, and deletes the message from SQS to keep the queue moving.
+
+### Database Questions
+* **Q**: "Why not use a polymorphic database table structure (e.g., `email_conversations`, `chat_conversations`)?"
+* **A**: Polymorphic tables would break our daily/weekly coaching workflows and scorecard queries. Keeping all channels in a single `conversation` table with a `channel` enum keeps database joins and reporting queries simple.
+
+### Scalability Questions
+* **Q**: "How will the system handle large email threads that exceed LLM context window limits?"
+* **A**: The normalizer applies a strict truncation limit (maximum 50,000 characters and keeps only the last 10 replies). This ensures transcripts stay within model context limits and keeps API costs predictable.
+
+---
+
+## 11. Final Presentation-Ready Plan
+
+This section outlines the rollout plan for presenting this design to the team.
+
+```
+PHASE 1: Foundation (Weeks 1-2)
+├─ Update DB Column Constraints
+├─ Create Ingestion Folder Layouts in S3
+└─ Write Channel Normalizers
+
+PHASE 2: Integration (Weeks 3-4)
+├─ Implement NormalizerFactory in main.py
+├─ Add Upstream Validations
+└─ Connect Ingestion Pipelines
+
+PHASE 3: Verification & Launch (Week 5)
+├─ Run Regression Tests
+├─ Deploy Monitoring Upgrades
+└─ Phased Production Release
+```
+
+### A. Phase-wise Implementation Plan
+* **Phase 1: Foundation & Schemas (Weeks 1-2)**:
+  * Update database constraints on the `conversation` table.
+  * Implement and unit-test the new normalizer classes (`ChatNormalizer`, `EmailNormalizer`, `CallNormalizer`).
+  * Set up S3 partition folders (`transcripts/chat/`, etc.).
+* **Phase 2: Core Worker Integration (Weeks 3-4)**:
+  * Update `main.py` to route conversations through the `TranscriptNormalizerFactory`.
+  * Implement the fallback parser for legacy formats.
+  * Build and test upstream ingestion routes.
+* **Phase 3: Rollout & Verification (Week 5)**:
+  * Run regression tests using existing call transcripts to ensure call auditing is unaffected.
+  * Deploy log parsing rules for Grafana Alloy to monitor multi-channel runtimes.
+  * Roll out to production, starting with Chat audits first, followed by WhatsApp and Email.
+
+### B. Migration Strategy
+1. **Zero Database Downtime**: Column changes (making `duration_seconds` and `recording_link` nullable) are backward-compatible and do not block the active call auditing service.
+2. **Backward-Compatible Parsing**: The worker supports legacy formats: if a message is marked as Chat but uses the old call JSON format, the normalizer automatically falls back to parsing `speaker_level_utterance` blocks.
+3. **Phased Rollout**: We will deploy the worker updates first. Once the worker is verified, we will connect the upstream channel ingestion routes one by one.
+
+### C. Key Project Risks
+* **LLM Input Latency**: Email threads are much larger than call transcripts. A sudden influx of large email audits can increase queue processing times. We will monitor SQS queue latency and scale worker containers if needed.
+* **Upstream Ingest Synchronization**: If upstream publishes S3 files before writing records to PostgreSQL, workers will throw missing row errors. We will implement strict validation checks on the ingestion side to enforce correct execution order.
+* **Token Costs**: Processing long email threads increases token usage. We will enforce strict truncation limits on transcripts to keep API costs under control.
+
+---
+*This plan is ready for review. Proceeding to design approval.*
